@@ -26,28 +26,53 @@ from datetime import datetime
 
 # ---- 订单状态 ----
 STATUS_WAITING = "waiting_receipt"      # 已受理，等待设备插件回执
-STATUS_ADMITTED = "admitted"            # 同区资源领齐，已准入（终态）
+STATUS_ADMITTED = "admitted"            # 同区资源领齐，已准入（验收/压测阶段）
 STATUS_RECEIPT_REJECTED = "receipt_rejected"  # 回执被拒绝，已回滚（终态）
 STATUS_FAILED = "failed"               # 资源/同区约束不满足，已回滚（终态）
+
+# ---- 准入后的停机回收状态 ----
+STATUS_UNBINDING = "unbinding"          # 已确认停机，核/大页已归还，等待设备插件解绑 VF
+STATUS_UNBIND_FAILED = "unbind_failed"  # 设备插件解绑失败，VF 仍归本单，可重试
+STATUS_RECLAIMED = "reclaimed"          # 本单全部资源已归还，回收完成（终态）
 
 STATUS_TEXT = {
     STATUS_WAITING: "等待设备插件回执",
     STATUS_ADMITTED: "已准入",
     STATUS_RECEIPT_REJECTED: "回执被拒·资源已归还",
     STATUS_FAILED: "分配失败·资源已归还",
+    STATUS_UNBINDING: "已停机·等待 VF 解绑",
+    STATUS_UNBIND_FAILED: "解绑失败·VF 仍占用",
+    STATUS_RECLAIMED: "回收完成",
 }
 
-TERMINAL_STATUSES = {STATUS_ADMITTED, STATUS_RECEIPT_REJECTED, STATUS_FAILED}
+TERMINAL_STATUSES = {STATUS_RECEIPT_REJECTED, STATUS_FAILED, STATUS_RECLAIMED}
 
 # ---- 回执状态 ----
 RECEIPT_HELD = "held"
 RECEIPT_APPROVED = "approved"
 RECEIPT_REJECTED = "rejected"
+RECEIPT_STALE = "stale"    # 解绑重试后，旧解绑回执作废（结果不再生效但保留可审计）
+
+# ---- 回执类型 ----
+RECEIPT_KIND_ALLOC = "alloc"      # 分配回执（提交带 VF 的申请时生成）
+RECEIPT_KIND_UNBIND = "unbind"    # 解绑回执（压测结束后回收 VF 时生成）
+
+# ---- 停机回收方式（二选一）----
+RECLAIM_STYLE_STOP_FIRST = "stop_first"   # 确认停机即归还核/大页；VF 等解绑成功再还
+RECLAIM_STYLE_WITH_UNBIND = "with_unbind"  # 核/大页与 VF 一起等到解绑成功后再归还
+RECLAIM_STYLES = {
+    RECLAIM_STYLE_STOP_FIRST: "停机即还核/大页（默认）",
+    RECLAIM_STYLE_WITH_UNBIND: "解绑成功后一起归还",
+}
+
+# 可以发起停机回收的状态：仅「已准入、尚未开始回收」
+AVAILABLE_FOR_DOWNTIME = {STATUS_ADMITTED}
 
 RECEIPT_TEXT = {
     RECEIPT_HELD: "扣住中",
     RECEIPT_APPROVED: "已放行",
     RECEIPT_REJECTED: "已拒绝",
+    RECEIPT_STALE: "已作废（重试后不生效）",
 }
 
 # ---- 核/大页分配时机 ----
@@ -278,6 +303,7 @@ class NumaDrillEngine:
                 self._event(
                     order["id"], rec["kind"], rid, rec["zone"], "return",
                     detail=f"归还{KIND_LABEL[rec['kind']]} {rid}（本单失败回滚）",
+                    released_phase=rec["phase"],
                 )
         order["resources"].clear()
         order["status"] = status
@@ -297,6 +323,21 @@ class NumaDrillEngine:
         order["status"] = STATUS_ADMITTED
         order["status_text"] = STATUS_TEXT[STATUS_ADMITTED]
         order["reason"] = reason
+        order["reclaim"] = {
+            "released": {"cores": 0, "hugepages": 0, "vf": 0},
+            "reclaim_style": None,
+            "cpu_hp_released_at": None,
+            "vf_release_requested_at": None,
+            "vf_released_at": None,
+            "receipt_tokens": [],
+            "attempts": 0,
+            "last_attempt": None,
+            "last_error": None,
+            "unbound_by_receipt": None,
+            "node_downtime_ack": False,
+            "stray_receipts_ignored": 0,
+            "completed_at": None,
+        }
         self._event(order["id"], "order", None, order["zone"], "admit", detail=reason)
 
     def _allocate_cpu_hp_after_receipt(self, order: dict) -> bool:
@@ -324,8 +365,8 @@ class NumaDrillEngine:
         return True
 
     # ------------------------------------------------------------- 订单视图
-    @staticmethod
-    def _public_order(order: dict) -> dict:
+    @classmethod
+    def _public_order(cls, order: dict) -> dict:
         return {
             "id": order["id"],
             "seq": order["seq"],
@@ -340,7 +381,18 @@ class NumaDrillEngine:
             "reason": order["reason"],
             "receipt_id": order["receipt_id"],
             "resources": [dict(r) for r in order["resources"]],
+            "holds_resources": bool(order["resources"]),
+            "holds": cls._holds_summary(order),
+            "reclaim": copy.deepcopy(order["reclaim"]),
         }
+
+    @staticmethod
+    def _holds_summary(order: dict) -> dict:
+        """按资源类别汇总本单仍占用（owner 仍在本单）的数量。"""
+        holds = {KIND_CORES: 0, KIND_HP: 0, KIND_VF: 0}
+        for rec in order["resources"]:
+            holds[rec["kind"]] += 1
+        return holds
 
     @staticmethod
     def _public_receipt(receipt: dict) -> dict:
@@ -353,6 +405,9 @@ class NumaDrillEngine:
             "created_at": receipt["created_at"],
             "resolved_at": receipt["resolved_at"],
             "note": receipt["note"],
+            "claimed_ids": list(receipt.get("claimed_ids", [])),
+            "kind": receipt.get("kind", RECEIPT_KIND_ALLOC),
+            "kind_text": "解绑回执" if receipt.get("kind") == RECEIPT_KIND_UNBIND else "分配回执",
         }
 
     # ------------------------------------------------------------- 提交申请
@@ -387,6 +442,7 @@ class NumaDrillEngine:
                 "reason": None,
                 "receipt_id": None,
                 "resources": [],
+                "reclaim": None,  # 准入后才会生成回收进度
             }
             self.orders[oid] = order
             self._event(
@@ -430,6 +486,8 @@ class NumaDrillEngine:
                     "note": ("回执已被演练台扣住，等待【放行】或【拒绝】"
                              if rstatus == RECEIPT_HELD
                              else "未设置扣住，模拟设备插件即时放行回执"),
+                    "kind": RECEIPT_KIND_ALLOC,
+                    "claimed_ids": [],
                 }
                 self.receipts[rid] = receipt
                 order["receipt_id"] = rid
@@ -485,13 +543,271 @@ class NumaDrillEngine:
 
             return self._public_order(order)
 
-    # ------------------------------------------------------------- 回执操作
+    # ------------------------------------------------------------- 停机回收
+    def _vf_records(self, order: dict) -> list[dict]:
+        return [r for r in order["resources"] if r["kind"] == KIND_VF]
+
+    def _release_resources(self, order: dict, kinds: set[str], phase: str, cause: str) -> list[str]:
+        """归还本单名下指定类别的资源；owner 不是本单的资源一律跳过（防重复归还）。"""
+        released = []
+        for rec in list(order["resources"]):
+            if rec["kind"] not in kinds:
+                continue
+            rid = rec["id"]
+            if self.owners.get(rid) != order["id"]:
+                # 理论上不会发生；即便发生（例如 owner 已被新单占用）也绝不清空，
+                # 保证「回执重送」不会动到已经分给新单的资源。
+                self._event(
+                    order["id"], rec["kind"], rid, rec["zone"], "return_skip",
+                    detail=f"资源 {rid} 当前 owner 为 {self.owners.get(rid)}，不是本单，跳过归还",
+                    released_phase=rec["phase"],
+                )
+                continue
+            self.owners[rid] = None
+            order["resources"].remove(rec)
+            order["reclaim"]["released"][
+                KIND_CORES if rec["kind"] == KIND_CORES else
+                KIND_HP if rec["kind"] == KIND_HP else KIND_VF
+            ] += 1
+            self._event(
+                order["id"], rec["kind"], rid, rec["zone"], "return",
+                detail=f"停机回收：归还{KIND_LABEL[rec['kind']]} {rid}（{cause}）",
+                released_phase=rec["phase"],
+            )
+            released.append(rid)
+        return released
+
+    def _check_reclaim(self, order: dict) -> None:
+        """资源全部归还后才置为回收完成（调用方持锁）。"""
+        if order["status"] in (STATUS_UNBINDING, STATUS_UNBIND_FAILED) and not order["resources"]:
+            order["status"] = STATUS_RECLAIMED
+            order["status_text"] = STATUS_TEXT[STATUS_RECLAIMED]
+            order["reclaim"]["completed_at"] = _now()
+            order["reason"] = (
+                "核、大页、VF 均已归还，本单资源回收完成。"
+            )
+            self._event(order["id"], "order", None, order["zone"], "reclaim_done",
+                        detail="本单全部资源已归还，回收完成")
+
+    def confirm_downtime(self, order_id: str, reclaim_style: str = RECLAIM_STYLE_STOP_FIRST) -> dict:
+        """压测结束、确认 Pod 已停机后发起回收。
+
+        reclaim_style:
+          * stop_first：确认停机即归还核/大页；无 VF 单直接完成回收；
+            有 VF 单等待一次解绑回执，成功时再归还 VF。
+          * with_unbind：确认停机时核/大页先不归还，等一次解绑回执成功后再一起归还
+            （失败则核/大页与 VF 都保持占用）。
+        """
+        if reclaim_style not in RECLAIM_STYLES:
+            raise ValidationError(f"回收方式只能是 {sorted(RECLAIM_STYLES)}，收到：{reclaim_style!r}")
+        with self._lock:
+            order = self.orders.get(order_id)
+            if order is None:
+                raise NotFoundError(f"订单不存在：{order_id}")
+            if order["status"] not in AVAILABLE_FOR_DOWNTIME:
+                raise ConflictError(
+                    f"{order_id} 当前状态为「{STATUS_TEXT[order['status']]}」，"
+                    "只有已准入（未开始回收）的订单才能确认停机。"
+                )
+            reclaim = order["reclaim"]
+            reclaim["reclaim_style"] = reclaim_style
+            reclaim["node_downtime_ack"] = True
+            self._event(order["id"], "order", None, order["zone"], "downtime_ack",
+                        detail=f"值班员确认 Pod 已停机，回收方式={RECLAIM_STYLES[reclaim_style]}")
+
+            vf_records = self._vf_records(order)
+            if not vf_records:
+                released = self._release_resources(order, {KIND_CORES, KIND_HP}, "停机确认", "确认停机")
+                reclaim["cpu_hp_released_at"] = _now()
+                order["status"] = STATUS_UNBINDING
+                order["status_text"] = STATUS_TEXT[STATUS_UNBINDING]
+                self._event(order["id"], "order", None, order["zone"], "cpu_hp_release",
+                            detail=f"无 VF 单：确认停机即归还核/大页 {', '.join(released) or '（无）'}")
+                self._check_reclaim(order)
+                return self._public_order(order)
+
+            if reclaim_style == RECLAIM_STYLE_STOP_FIRST:
+                # 选「停机即还」：核/大页先归还，VF 等解绑回执。
+                released = self._release_resources(order, {KIND_CORES, KIND_HP}, "停机确认", "确认停机")
+                reclaim["cpu_hp_released_at"] = _now()
+                detail = (f"确认停机：核/大页已归还 {', '.join(released) or '（无）'}；"
+                          "VF 仍归本单，等待解绑回执")
+            else:
+                # 选「解绑成功后一起归还」：此刻不动任何资源，等解绑成功。
+                detail = "确认停机：选择解绑成功后一起归还，核/大页与 VF 暂不归还，等待解绑回执"
+
+            order["status"] = STATUS_UNBINDING
+            order["status_text"] = STATUS_TEXT[STATUS_UNBINDING]
+            reclaim["attempts"] = 1
+            receipt = self._create_unbind_receipt(order, _now(), None)
+            reclaim["vf_release_requested_at"] = receipt["created_at"]
+            reclaim["last_attempt"] = {
+                "receipt_id": receipt["id"],
+                "attempt": 1,
+                "started_at": receipt["created_at"],
+                "result": None,
+            }
+            self._event(order["id"], "order", None, order["zone"], "cpu_hp_release"
+                        if reclaim_style == RECLAIM_STYLE_STOP_FIRST else "reclaim_wait",
+                        detail=f"{detail}；解绑回执 {receipt['id']}")
+            order["reason"] = (
+                f"已停机（{RECLAIM_STYLES[reclaim_style]}）："
+                + ("核/大页已归还；" if reclaim_style == RECLAIM_STYLE_STOP_FIRST
+                   else "核/大页与 VF 均未归还；")
+                + f"VF {', '.join(r['id'] for r in self._vf_records(order))} 仍归本单，"
+                f"等待解绑回执 {receipt['id']}。解绑成功前其他申请照常办理。"
+            )
+            self._event(order["id"], "order", None, order["zone"], "waiting_unbind",
+                        detail=order["reason"])
+            return self._public_order(order)
+
+    def _create_unbind_receipt(self, order: dict, ts: str, previous: str | None) -> dict:
+        """为一次解绑尝试生成回执（每次尝试一张，只认本次结果）。"""
+        self._receipt_seq += 1
+        rid = f"R{self._receipt_seq}"
+        self.receipts[rid] = {
+            "id": rid,
+            "order_id": order["id"],
+            "vf_ids": [r["id"] for r in self._vf_records(order)],
+            "status": RECEIPT_HELD,
+            "created_at": ts,
+            "resolved_at": None,
+            "note": ("解绑回执（设备插件解绑结果），由演练网页人工放行/拒绝"
+                     if previous is None
+                     else f"解绑重试第 {order['reclaim']['attempts']} 次回执，替代 {previous}"),
+            "kind": RECEIPT_KIND_UNBIND,
+            "claimed_ids": [],
+        }
+        order["reclaim"]["receipt_tokens"].append(rid)
+        self._event(
+            order["id"], "receipt", rid, order["zone"], "receipt_created",
+            detail=f"设备插件解绑回执 {rid}（VF {', '.join(self.receipts[rid]['vf_ids']) or '—'}）",
+            receipt_kind=RECEIPT_KIND_UNBIND,
+        )
+        return self.receipts[rid]
+
+    def retry_unbind(self, order_id: str) -> dict:
+        """解绑失败后重试：作废上一次解绑回执，生成新回执；之后只认新回执的结果。"""
+        with self._lock:
+            order = self.orders.get(order_id)
+            if order is None:
+                raise NotFoundError(f"订单不存在：{order_id}")
+            if order["status"] != STATUS_UNBIND_FAILED:
+                raise ConflictError(
+                    f"{order_id} 当前状态为「{STATUS_TEXT[order['status']]}」，"
+                    "只有「解绑失败」的订单才能重试。"
+                )
+            previous = order["reclaim"]["last_attempt"]["receipt_id"]
+            old = self.receipts[previous]
+            old["status"] = RECEIPT_STALE
+            old["resolved_at"] = _now()
+            old["note"] = f"已被 {order_id} 的解绑重试作废，结果不再生效"
+            order["reclaim"]["attempts"] += 1
+            order["reclaim"]["last_error"] = None
+            order["reclaim"]["vf_release_requested_at"] = _now()
+            receipt = self._create_unbind_receipt(order, _now(), previous)
+            order["reclaim"]["last_attempt"] = {
+                "receipt_id": receipt["id"],
+                "attempt": order["reclaim"]["attempts"],
+                "started_at": receipt["created_at"],
+                "result": None,
+            }
+            order["status"] = STATUS_UNBINDING
+            order["status_text"] = STATUS_TEXT[STATUS_UNBINDING]
+            order["reason"] = (
+                f"解绑重试第 {order['reclaim']['attempts']} 次：新回执 {receipt['id']}，"
+                f"上一次回执 {previous} 已作废；VF 仍归本单。"
+            )
+            self._event(order["id"], "order", None, order["zone"], "unbind_retry",
+                        detail=order["reason"], superseded_receipt=previous)
+            return self._public_order(order)
+
+    def _handle_unbind_result(self, order: dict, receipt: dict, approved: bool) -> dict:
+        """只处理当前生效的解绑回执；过期回执已被置为 stale，不会走到这里。"""
+        reclaim = order["reclaim"]
+        if approved:
+            ts = _now()
+            reclaim["last_attempt"]["result"] = "approved"
+            reclaim["unbound_by_receipt"] = receipt["id"]
+            released = self._release_resources(order, {KIND_VF}, receipt["id"], "解绑成功")
+            self._event(order["id"], "order", None, order["zone"], "vf_release",
+                        detail=f"回执 {receipt['id']} 解绑成功：归还 VF {', '.join(released) or '（无）'}")
+            if reclaim["cpu_hp_released_at"] is None:
+                # 「解绑成功后一起归还」：此时才归还核/大页。
+                more = self._release_resources(order, {KIND_CORES, KIND_HP}, receipt["id"], "解绑成功后一并归还")
+                reclaim["cpu_hp_released_at"] = ts
+                if more:
+                    self._event(order["id"], "order", None, order["zone"], "cpu_hp_release",
+                                detail=f"解绑成功后一并归还核/大页 {', '.join(more)}")
+            reclaim["vf_released_at"] = ts
+            order["reason"] = (
+                f"解绑回执 {receipt['id']} 成功，VF 已归还；"
+                + ("本单全部资源已归还。" if not order["resources"] else "仍有资源未归还。")
+            )
+            self._check_reclaim(order)
+            if order["status"] != STATUS_RECLAIMED:
+                order["status_text"] = STATUS_TEXT[order["status"]]
+        else:
+            reclaim["vf_released_at"] = None
+            reclaim["last_attempt"]["result"] = "rejected"
+            reclaim["last_error"] = f"设备插件解绑回执 {receipt['id']} 失败"
+            order["status"] = STATUS_UNBIND_FAILED
+            order["status_text"] = STATUS_TEXT[STATUS_UNBIND_FAILED]
+            order["reason"] = (
+                f"设备插件解绑回执 {receipt['id']} 失败：VF "
+                f"{', '.join(r['id'] for r in self._vf_records(order))} 仍归本单，"
+                "核/大页保持已归还；可重试解绑（重试后只认新回执）。"
+            )
+            self._event(order["id"], "order", None, order["zone"], "unbind_failed",
+                        detail=order["reason"], receipt_id=receipt["id"])
+        return self._public_order(order)
+
+    def _resolve_unbind_receipt(self, receipt: dict, action: str) -> tuple[dict, dict]:
+        """解绑回执处理：只认当前生效回执，作废/重复/迟到的结果一律不生效。"""
+        order = self.orders[receipt["order_id"]]
+        reclaim = order["reclaim"]
+        current = reclaim["last_attempt"]["receipt_id"] if reclaim["last_attempt"] else None
+
+        if receipt["status"] == RECEIPT_STALE:
+            reclaim["stray_receipts_ignored"] += 1
+            self._event(order["id"], "receipt", receipt["id"], order["zone"], "receipt_stale",
+                        detail=f"过期回执 {receipt['id']}（已被重试作废）结果被忽略，未改动任何资源",
+                        receipt_kind=RECEIPT_KIND_UNBIND)
+            raise ConflictError(
+                f"回执 {receipt['id']} 已被解绑重试作废，结果不再生效；"
+                f"请以本次回执 {current} 为准。"
+            )
+        if receipt["status"] != RECEIPT_HELD or receipt["id"] != current:
+            raise ConflictError(
+                f"回执 {receipt['id']} 当前状态为「{RECEIPT_TEXT[receipt['status']]}」"
+                f"（当前生效解绑回执 {current}），不能重复操作；每张回执只处理一次。"
+            )
+        if order["status"] not in (STATUS_UNBINDING, STATUS_UNBIND_FAILED):
+            raise ConflictError(
+                f"订单 {order['id']} 当前状态为「{STATUS_TEXT[order['status']]}」，"
+                "不需要解绑。"
+            )
+
+        approved = action == "release"
+        receipt["status"] = RECEIPT_APPROVED if approved else RECEIPT_REJECTED
+        receipt["resolved_at"] = _now()
+        receipt["note"] = "演练操作：解绑成功" if approved else "演练操作：解绑失败"
+        order_view = self._handle_unbind_result(order, receipt, approved)
+        return order_view, self._public_receipt(receipt)
+
+    # ------------------------------------------------------------- 全局回执处理
     def resolve_receipt(self, receipt_id: str, action: str) -> tuple[dict, dict]:
-        """对扣住的回执执行 release（放行）或 reject（拒绝）。"""
+        """处理一张回执：分配回执（release/reject）或解绑回执（release=解绑成功 / reject=失败）。
+
+        每张回执只能处理一次；重复操作 409；未知回执 404。已被重试作废的解绑回执
+        再被送达时按「过期回执」忽略并返回 409，不会重复归还资源。
+        """
         if action not in ("release", "reject"):
             raise ValidationError(f"回执动作只能是 release/reject，收到：{action!r}")
         with self._lock:
             receipt = self.receipts.get(receipt_id)
+            if receipt is not None and receipt["kind"] == RECEIPT_KIND_UNBIND:
+                return self._resolve_unbind_receipt(receipt, action)
             if receipt is None:
                 raise NotFoundError(f"回执不存在：{receipt_id}")
             if receipt["status"] != RECEIPT_HELD:
@@ -500,6 +816,11 @@ class NumaDrillEngine:
                     f"不能重复操作；每张扣住的回执只能放行或拒绝一次。"
                 )
             order = self.orders[receipt["order_id"]]
+            if order["status"] != STATUS_WAITING:
+                raise ConflictError(
+                    f"回执 {receipt_id} 所属订单 {order['id']} 状态为"
+                    f"「{STATUS_TEXT[order['status']]}」，分配回执已不再生效。"
+                )
             zone_name = self.zones[order["zone"]]["name"] if order["zone"] is not None else "?"
 
             if action == "release":

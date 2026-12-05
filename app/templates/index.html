@@ -77,7 +77,7 @@
 
       <div class="card">
         <h2>② 页面内自动演练（按题面剧本）</h2>
-        <p class="muted">每次运行先重置样例节点，再提交扣住回执的首单与无 VF 第二单，先查第二单是否办结，然后对首单回执分别走「放行」或「拒绝」分支，自动核对两单结果、各区余量与 VF 领还记录。命令行等价脚本：<code>scripts/drill.py</code>。</p>
+        <p class="muted">每次运行先重置样例节点，再提交扣住回执的首单与无 VF 第二单，先查第二单是否办结，然后对首单回执分别走「放行」或「拒绝」分支，自动核对两单结果、各区余量与 VF 领还记录。命令行等价脚本：<code>scripts/drill.py</code>；压测后回收的自动自测见下方「③ 压测后停机回收」。</p>
         <div class="drill-buttons">
           <button id="drill-release" class="btn btn-success" type="button">运行：放行分支</button>
           <button id="drill-reject" class="btn btn-danger" type="button">运行：拒绝分支</button>
@@ -85,6 +85,15 @@
         <div id="drill-log" class="drill-log" aria-live="polite">
           <div class="log-line log-dim">尚未运行。也可以提交「剧本首单 O1」后，在右侧订单表上手动点「放行回执 / 拒绝回执」。</div>
         </div>
+      </div>
+
+      <div class="card">
+        <h2>③ 压测后停机回收</h2>
+        <p class="muted">压测结束后，值班员在订单表上对已准入的单点「确认停机并回收」；无 VF 的单立即归还核和大页；有 VF 的单在网页上模拟设备插件解绑成功或失败。核/大页可随停机确认归还，也可等解绑成功后一起归还（下单时在订单表下拉框选择）。解绑成功前 VF 仍归原单、其他申请照常办结；解绑失败可重试，重试后只认本次回执；重复/过期回执不会重复归还，也不会动到已分给新单的资源。</p>
+        <div class="drill-buttons">
+          <button id="drill-reclaim" class="btn btn-primary" type="button">运行：停机回收自测（无 VF / 失败重试 / 旧回执 / 新申请）</button>
+        </div>
+        <p class="hint">自动自测会重置节点，依次覆盖：无 VF 单确认停机即回收；带 VF 单解绑失败 → VF 仍占用期间新申请照常办结 → 重试后旧回执被忽略 → 重新解绑成功 → 全部归还才显示回收完成。</p>
       </div>
 
       <div class="card">
@@ -104,6 +113,7 @@
           <li>或拒绝 O1 回执 → O1 回滚本单全部预留：两区余量恢复样例；VF 台账出现「领取 + 归还」一对记录。</li>
           <li>另试 3 核申请：全节点共 4 核但单区最多 2 核 → 总量够、单区不够，直接失败且不动库存。</li>
           <li>对照「回执后分配」：等待期不占核/大页，O2 可抢先准入 NUMA0；之后放行 O1 会因同区核/页耗尽而失败，VF 自动归还。</li>
+          <li>压测结束：对已准入单点「确认停机并回收」。无 VF 单立即归还核/页并显示回收完成；有 VF 单先归还核/页（或按选择等解绑后一起还），VF 等解绑回执。解绑失败时 VF 仍归原单、可重试；重试后的旧回执再送达只按过期回执忽略。</li>
         </ol>
       </div>
     </section>
@@ -126,7 +136,7 @@
                 <th>分配时机</th>
                 <th>设备插件回执</th>
                 <th>状态 / 分配区</th>
-                <th>已领资源</th>
+                <th>已领 / 仍占用资源</th>
                 <th>原因与操作</th>
               </tr>
             </thead>

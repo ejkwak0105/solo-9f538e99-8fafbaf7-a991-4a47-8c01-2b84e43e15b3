@@ -274,3 +274,29 @@ details.card[open] summary { margin-bottom: 12px; }
   .zones-grid, .config-grid, .preset-grid { grid-template-columns: 1fr; }
   .topbar h1 { font-size: 16px; }
 }
+
+/* ---------------- 停机回收 ---------------- */
+.hold-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.hold-chip {
+  font-family: var(--mono); font-size: 11px; font-weight: 700;
+  padding: 2px 8px; border-radius: 6px;
+  background: var(--alloc-bg); border: 1px solid #93c5fd; color: var(--alloc);
+}
+.hold-chip.hold-vf { background: #fdf2f8; border-color: #f9a8d4; color: #be185d; }
+.hold-none { color: var(--ok); font-size: 12px; font-weight: 600; }
+.holds-label { margin-top: 7px; font-size: 11.3px; color: var(--ink-faint); }
+.unbind-receipt { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); }
+.unbind-receipt small { display: block; margin-bottom: 3px; }
+.reclaim-box {
+  margin-top: 9px; border: 1px solid #ddd6fe; border-radius: 10px;
+  background: #faf5ff; padding: 9px 11px; min-width: 220px;
+}
+.reclaim-title { font-size: 11.8px; font-weight: 700; color: #5b21b6; margin-bottom: 7px; }
+.reclaim-error { font-size: 11.8px; color: var(--bad); margin-bottom: 7px; }
+.reclaim-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.reclaim-controls .btn { padding: 5px 9px; font-size: 12px; }
+.reclaim-controls .select-sm {
+  width: auto; max-width: 160px; padding: 5px 7px; font-size: 12px; border-radius: 7px;
+}
+.reclaim-done { background: var(--ok-bg); border-color: #86efac; color: var(--ok); font-weight: 700; }
+.reclaim-done small { display: block; font-weight: 400; margin-top: 3px; color: var(--ok); }

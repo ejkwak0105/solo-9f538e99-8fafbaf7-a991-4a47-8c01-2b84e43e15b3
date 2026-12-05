@@ -92,3 +92,101 @@ class ServerApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class ReclaimHttpTests(unittest.TestCase):
+    """停机回收相关的 HTTP 路由与状态码。"""
+
+    def setUp(self):
+        self.client = app.test_client()
+        self.client.post("/api/reset", json={})
+
+    def post_json(self, path, payload=None):
+        return self.client.post(path, data=json.dumps(payload or {}),
+                                content_type="application/json")
+
+    def state(self):
+        return self.client.get("/api/state").get_json()
+
+    def _admitted(self, payload):
+        r = self.post_json("/api/orders", payload)
+        order = r.get_json()["order"]
+        if order["receipt_id"]:
+            rr = self.post_json(f"/api/receipts/{order['receipt_id']}/release")
+            order = rr.get_json()["order"]
+        return order
+
+    def test_no_vf_downtime_over_http(self):
+        order = self._admitted({"cores": 2, "hugepages": 2, "vf": False})
+        self.assertEqual(order["status"], "admitted")
+        r = self.post_json(f"/api/orders/{order['id']}/downtime", {"reclaim_style": "stop_first"})
+        self.assertEqual(r.status_code, 200, r.data)
+        view = r.get_json()["order"]
+        self.assertEqual(view["status"], "reclaimed")
+        self.assertFalse(view["holds_resources"])
+        self.assertEqual(self.state()["zones"][0]["free"],
+                         {"cores": 2, "hugepages": 2, "vf": 1})
+
+    def test_vf_unbind_failure_retry_over_http(self):
+        self.client.post("/api/reset", json={"zones": [
+            {"cores": 4, "hugepages": 4, "vf": 1},
+            {"cores": 2, "hugepages": 0, "vf": 0},
+        ]})
+        order = self._admitted({"cores": 2, "hugepages": 2, "vf": True, "hold_receipt": True})
+        r = self.post_json(f"/api/orders/{order['id']}/downtime", {})
+        self.assertEqual(r.status_code, 200)
+        view = r.get_json()["order"]
+        self.assertEqual(view["status"], "unbinding")
+        rid = view["reclaim"]["last_attempt"]["receipt_id"]
+
+        # 解绑失败
+        rj = self.post_json(f"/api/receipts/{rid}/reject")
+        self.assertEqual(rj.status_code, 200)
+        self.assertEqual(rj.get_json()["order"]["status"], "unbind_failed")
+        self.assertEqual(self.state()["zones"][0]["free"]["vf"], 0)
+
+        # 重试
+        rr = self.post_json(f"/api/orders/{order['id']}/unbind-retry")
+        self.assertEqual(rr.status_code, 200)
+        new_rid = rr.get_json()["order"]["reclaim"]["last_attempt"]["receipt_id"]
+        self.assertNotEqual(new_rid, rid)
+
+        # 旧回执重送 → 409 且不归还
+        stale = self.post_json(f"/api/receipts/{rid}/release")
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(self.state()["zones"][0]["free"]["vf"], 0)
+
+        # 新回执成功 → 回收完成
+        done = self.post_json(f"/api/receipts/{new_rid}/release")
+        self.assertEqual(done.status_code, 200)
+        self.assertEqual(done.get_json()["order"]["status"], "reclaimed")
+        self.assertEqual(self.state()["zones"][0]["free"],
+                         {"cores": 4, "hugepages": 4, "vf": 1})
+
+    def test_downtime_error_codes(self):
+        r = self.post_json("/api/orders/NOPE/downtime")
+        self.assertEqual(r.status_code, 404)
+        r = self.post_json("/api/orders/O1/downtime")   # O1 不存在
+        self.assertEqual(r.status_code, 404)
+        w = self.post_json("/api/orders", {
+            "cores": 2, "hugepages": 2, "vf": True, "hold_receipt": True}).get_json()["order"]
+        r = self.post_json(f"/api/orders/{w['id']}/downtime")  # 还在等回执
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.post_json("/api/orders/NOPE/unbind-retry").status_code, 404)
+        self.assertEqual(self.post_json(
+            f"/api/orders/{w['id']}/downtime", {"reclaim_style": "bad"}).status_code, 400)
+
+    def test_state_exposes_holds_and_unbind_receipts(self):
+        self.client.post("/api/reset", json={"zones": [
+            {"cores": 4, "hugepages": 4, "vf": 1},
+            {"cores": 2, "hugepages": 0, "vf": 0},
+        ]})
+        order = self._admitted({"cores": 2, "hugepages": 2, "vf": True, "hold_receipt": True})
+        r = self.post_json(f"/api/orders/{order['id']}/downtime", {})
+        view = r.get_json()["order"]
+        self.assertEqual(view["holds"], {"cores": 0, "hugepages": 0, "vf": 1})
+        rid = view["reclaim"]["last_attempt"]["receipt_id"]
+        receipts = self.state()["receipts"]
+        receipt = next(x for x in receipts if x["id"] == rid)
+        self.assertEqual(receipt["kind"], "unbind")
+        self.assertEqual(receipt["vf_ids"], ["numa0-vf0"])

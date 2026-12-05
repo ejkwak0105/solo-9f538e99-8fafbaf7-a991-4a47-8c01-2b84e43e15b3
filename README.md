@@ -7,6 +7,12 @@
 不可重领，任何失败都归还本单已领和预留的资源；页面展示每单状态、分配区、各区余量和
 VF 领还台账。
 
+**压测后停机回收（本版新增）**：压测结束后值班员在订单表确认 Pod 已停机并回收：
+无 VF 的单立即归还核/大页；有 VF 的单在网页模拟设备插件解绑成功/失败，解绑成功前 VF
+仍归原单、其他申请照常办结；核/大页可选「确认停机即归还」或「解绑成功后一起归还」。
+解绑失败可重试，重试后旧回执作废、只认本次结果；回执重送不会多记归还，也不会动到
+已经分给新单的资源；全部归还后才显示「回收完成」。
+
 ## 1. 快速启动
 
 ### 方式 A：Docker Compose（题目要求的交付方式）
@@ -25,7 +31,7 @@ docker compose up --build
 > 本仓库的验证环境没有安装/启动 Docker 守护进程（`docker: command not found`，无
 > `/var/run/docker.sock`），因此镜像构建与 `compose up` 未能在该沙箱内实跑；
 > 已用与 Dockerfile 完全相同的启动命令 `python -m gunicorn -w 1 --threads 8
-> -b 0.0.0.0:8000 app.server:app` 在本地验证（49/49 演练核对通过），
+> -b 0.0.0.0:8000 app.server:app` 在本地验证（66/66 演练核对通过），
 > 并用 PyYAML 校验了 `docker-compose.yml` 结构。
 
 ### 方式 B：本地直接运行
@@ -56,7 +62,10 @@ python3 -m unittest discover -s tests -v
 bash scripts/verify.sh          # 默认端口 8000，可传参：bash scripts/verify.sh 8010
 ```
 
-本次交付前该脚本实测：15/15 测试通过、演练 **49/49** 核对项通过、退出码 0。
+本次交付前该脚本实测：**26/26** 测试通过、演练 **66/66** 核对项通过、退出码 0。
+
+> 注：本沙箱的验证环境没有 docker CLI/daemon，Compose 未实跑；上表数据是用与
+> Dockerfile 完全等价的 `gunicorn -w 1 --threads 8 app.server:app` 启动后实测的。
 
 ## 2. 样例节点与演练剧本
 
@@ -88,6 +97,12 @@ bash scripts/verify.sh          # 默认端口 8000，可传参：bash scripts/v
 5. 补充场景 D（策略对照）：O1 用「回执后分配」扣住回执时，核/大页不扣（NUMA0 仍
    `2/2`，仅 VF 被设备插件选定预留）；O2 无 VF 单随即在 NUMA0 准入并拿走核/页；
    此时放行 O1 → 同区核/页已耗尽，O1 `failed` 并回滚已预留的 VF。
+6. 补充场景 E（压测后停机回收，页面「③ 压测后停机回收」按钮或 `scripts/drill.py`）：
+   - 无 VF 单（2核+2大页）准入后点「确认停机并回收」→ 立即归还核/大页 → `reclaimed`；
+   - 带 VF 单停机 → `unbinding`（核/页已还、VF 仍归原单）；解绑失败 → `unbind_failed`
+     （VF 仍占用，可重试）；期间新申请照常办结；
+   - 重试生成新解绑回执、旧回执作废；旧回执重送返回 409，不多记归还、不动新单资源；
+   - 新回执解绑成功后才 `reclaimed`，归还计数只记一次。
 
 ## 3. 实现内容
 
@@ -100,10 +115,11 @@ bash scripts/verify.sh          # 默认端口 8000，可传参：bash scripts/v
 │   ├── templates/index.html# 单页控制台（拓扑/表单/订单表/VF 台账/事件流/自动演练日志）
 │   └── static/style.css     # 控制台样式（状态色、资源 chip、响应式）
 │   └── static/app.js       # 轮询渲染、表单、放行/拒绝、页面内自动演练与自动核对
-├── scripts/drill.py        # 标准库端到端核对脚本（49 项断言，含 JSON 报告）
+├── scripts/drill.py        # 标准库端到端核对脚本（66 项断言，含 JSON 报告）
 ├── tests/
-│   ├── test_engine.py      # 引擎单测：两分支、回滚、同区约束、策略对照、40 线程并发不变量
-│   └── test_server.py      # Flask 测试客户端：页面/API/状态码/完整 HTTP 剧本
+│   ├── test_engine.py      # 引擎单测：两分支、回滚、同区约束、策略对照、并发不变量、
+│   │                       #   停机回收/解绑失败重试/旧回执幂等
+│   └── test_server.py      # Flask 测试客户端：页面/API/状态码/完整 HTTP 剧本/回收路由
 ├── requirements.txt        # Flask + gunicorn
 ├── Dockerfile              # python:3.11-slim + gunicorn 单 worker 多线程
 ├── docker-compose.yml      # 端口 8000、健康检查、restart 策略
@@ -120,9 +136,12 @@ bash scripts/verify.sh          # 默认端口 8000，可传参：bash scripts/v
   的区，按 NUMA 序号选第一个可行区；失败原因逐区给出缺口（区分「总量够」与
   「单区够」）。
 - **订单状态机**：
-  `waiting_receipt`（等回执）→ `admitted`（终态）；
+  `waiting_receipt`（等回执）→ `admitted`（已准入，可发起停机回收）；
   或 → `receipt_rejected`（回执被拒，回滚终态）；
-  提交即发现无可行区、或回执放行时资源已被他单拿走 → `failed`（回滚终态）。
+  提交即发现无可行区、或回执放行时资源已被他单拿走 → `failed`（回滚终态）；
+  压测后：`admitted` --确认停机--> `unbinding`（等解绑）/直接 `reclaimed`；
+  `unbinding` --解绑失败--> `unbind_failed` --重试--> `unbinding`；
+  `unbinding` --解绑成功且资源全部归还--> `reclaimed`（回收完成，终态）。
 - **回执模拟**：带 VF 的申请会生成回执 `R<n>`；`hold_receipt=true` 时回执为 `held`
   （页面显示「放行/拒绝」按钮），否则设备插件即时 `approved`。回执操作只改内存状态、
   不阻塞请求线程，所以扣住回执期间其他 `POST /api/orders` 立即得到终态结果。
@@ -135,12 +154,26 @@ bash scripts/verify.sh          # 默认端口 8000，可传参：bash scripts/v
 - **失败归还**：`_rollback` 遍历本单 `resources`，凡 owner 仍是本单的资源一律清空
   并写 `return` 事件，订单资源列表清空。拒绝回执、容量失败后的二次分配失败都走同一路径。
 - **台账**：`ledger` 记录每次 `claim/return/confirm/receipt_created/receipt_release/
-  receipt_reject/submit/admit/rollback/capacity_denied/node_reset`；页面单独抽取
-  `vf_ledger` 展示 VF 领还记录，另有完整事件流可展开。
+  receipt_reject/submit/admit/rollback/capacity_denied/node_reset`，以及回收相关
+  `downtime_ack/cpu_hp_release/reclaim_wait/waiting_unbind/vf_release/unbind_failed/
+  unbind_retry/receipt_stale/return_skip/reclaim_done`；页面单独抽取 `vf_ledger`
+  展示 VF 领还记录，另有完整事件流可展开。
 - **前端**：每秒轮询 `/api/state` 重绘两区资源 chip（空闲虚线灰 / 预留琥珀 / 正式
   分配蓝，chip 上带 owner 单号）、订单表（状态徽章、分配区、资源明细、逐单原因、
   回执操作按钮）、VF 台账与事件流；左栏「运行：放行/拒绝分支」会在浏览器里复现
   整套剧本并把 ✓/✗ 核对过程打到演练日志面板。
+- **停机回收前端**：订单表新增「仍占用」栏（按核/大页/VF 汇总，全部归还后显示
+  「无」）；已准入单显示回收方式下拉（停机即还核/大页 / 解绑成功后一起归还）与
+  「确认停机并回收」；等待解绑/解绑失败单显示「模拟解绑成功 / 模拟解绑失败」与
+  「重试解绑」；`reclaimed` 后显示回收完成及归还计数。左栏「运行：停机回收自测」
+  在浏览器内自动覆盖无 VF 回收、解绑失败重试、旧回执重送、新申请等场景。
+- **回收记账规则**：
+  - 归还按具体资源 ID 校验 `owners[id] == 本单` 后再清空，本单 `resources` 同步移除；
+    因所有权已转给新单的资源不会被清空（`return_skip` 事件留痕）。
+  - 解绑回执每张只处理一次；`retry_unbind` 把上一张置为 `stale`，之后旧回执的
+    成功/失败结果都返回 409 并计入 `stray_receipts_ignored`。
+  - 只有本单 `resources` 为空时才进入 `reclaimed`；分配回执所属订单若已不在
+    `waiting_receipt`，重送返回 409，不触发回滚。
 
 ### HTTP API
 
@@ -150,24 +183,31 @@ bash scripts/verify.sh          # 默认端口 8000，可传参：bash scripts/v
 | `GET /api/health` | 健康检查 |
 | `GET /api/state` | 全量快照：`zones`（总量/空闲/每个资源 owner）、`orders`、`receipts`、`ledger`、`vf_ledger`、`config` |
 | `POST /api/reset` | 重置；body 为空用样例配置，或 `{"zones":[{"cores":2,"hugepages":2,"vf":1},{"cores":2,"hugepages":0,"vf":0}]}` |
-| `POST /api/orders` | 提交：`{cores, hugepages, vf:bool, policy:"reserve_first"|"after_receipt", hold_receipt:bool}` |
-| `POST /api/receipts/<Rid>/release` | 放行扣住的回执 |
-| `POST /api/receipts/<Rid>/reject` | 拒绝扣住的回执 |
+| `POST /api/orders` | 提交：`{cores, hugepages, vf:bool, policy:"reserve_first"\|"after_receipt", hold_receipt:bool}` |
+| `POST /api/receipts/<Rid>/release` | 分配回执=放行；解绑回执=解绑成功 |
+| `POST /api/receipts/<Rid>/reject` | 分配回执=拒绝；解绑回执=解绑失败 |
+| `POST /api/orders/<Oid>/downtime` | 确认 Pod 已停机并回收；body 可带 `{"reclaim_style":"stop_first"\|"with_unbind"}` |
+| `POST /api/orders/<Oid>/unbind-retry` | 解绑失败后重试：旧回执作废、生成新回执 |
 
 业务性容量失败返回 HTTP 201/200 且订单 `status=failed`（方便演练脚本观察）；
-参数错误 400、回执不存在 404、回执已处理 409。
+参数错误 400、回执不存在/订单不存在 404、回执已处理或订单状态不允许操作 409。
+`/api/state` 的订单对象新增 `holds`（仍占用数量）、`holds_resources`、`reclaim`
+（回收进度：归还计数、方式、回执链、尝试次数、最后错误、完成时间）；回执对象新增
+`kind`（`alloc`/`unbind`）与 `kind_text`。
 
 ## 4. 实测结果（本次交付前已执行）
 
-- `python3 -m unittest discover -s tests -v`：**15/15 通过**
-  （11 个引擎用例 + 4 个 HTTP 用例，含 40 线程并发抢占不变量）。
-- `python3 scripts/drill.py` 对 `python -m app.server`（Flask threaded）：
-  **核对项 49/49 通过，退出码 0**（报告：`scripts/drill-report.json`）。
-- 同一脚本对 Dockerfile 等价命令 `gunicorn -w 1 --threads 8 app.server:app`：
-  **49/49 通过**。
+- `python3 -m unittest discover -s tests -v`：**26/26 通过**（17 个引擎用例 + 9 个
+  HTTP 用例，含 40 线程并发抢占与 20 线程并发停机回收不变量）。
+- `python3 scripts/drill.py` 对 Dockerfile 等价命令
+  `gunicorn -w 1 --threads 8 app.server:app`：**核对项 66/66 通过，退出码 0**
+  （报告：`scripts/drill-report.json`）。
+- 用 jsdom 加载真实页面与 `app.js`，真实点击三个自动按钮：放行分支 / 拒绝分支 /
+  停机回收自测均全部通过；并逐步点击订单表上的「放行回执 → 确认停机 → 模拟解绑失败
+  → 重试解绑 → 模拟解绑成功」，页面状态与占用显示符合预期。
 - 静态资源 `/`、`/static/style.css`、`/static/app.js` 均 200；`node --check app.js`
-  语法通过；JS 中 21 个元素 id 与 `index.html` 全部交叉匹配；`docker-compose.yml`
-  YAML 解析与关键字段校验通过。
+  语法通过；`index.html` 中的元素 id 均能在 `app.js` 中找到引用；`docker-compose.yml`
+  YAML 解析与关键字段校验通过（本版未改动 Dockerfile/Compose）。
 
 两个题面分支的关键终态（脚本实测摘录）：
 
@@ -187,6 +227,17 @@ bash scripts/verify.sh          # 默认端口 8000，可传参：bash scripts/v
 `2核+1大页` 对照单 `admitted` @ NUMA0；`after_receipt` 对照中 O2 抢先准入后
 O1 放行失败、VF 自动归还（NUMA0 终态 `{核0,页0,VF1}`，O2 持有核/页）。
 
+停机回收实测（`scripts/drill.py` 场景 E 与页面自测）：
+
+| 步骤 | 结果 |
+|---|---|
+| 无 VF 单（2核+2大页）确认停机 | 立即 `reclaimed`，归还 2 核/2 页，NUMA0 恢复 `{2,2,1}` |
+| 带 VF 单停机（停机即还方式） | `unbinding`，`holds={0核,0页,1VF}`，核/页已回空闲池 |
+| 解绑失败 | `unbind_failed`，VF 仍归原单；期间无 VF 新申请 `admitted`、带 VF 新申请 `failed` |
+| 重试后旧回执重送 | HTTP 409；VF 仍归原单，未多记归还 |
+| 旧回执后新单资源 | 新单仍 `admitted` 且 owner 未变（4 个核/页资源都在新单名下） |
+| 新回执解绑成功 | `reclaimed`，归还计数 `{2核,2页,1VF}` 只记一次，VF 回空闲池 |
+
 ## 5. 待补项 / 已知限制
 
 1. **未在真实 Docker 守护进程中构建运行**：验证沙箱没有 docker CLI/daemon；
@@ -200,10 +251,15 @@ O1 放行失败、VF 自动归还（NUMA0 终态 `{核0,页0,VF1}`，O2 持有�
    假 device plugin 做集成测试）。
 4. **单节点、固定两区**：配置接口支持改两区数量，但没有多节点、跨节点调度和
    Pod 启动失败重试/事件（K8s Events）等语义。
-5. **前端未做无头浏览器自动化点击**：沙箱无 Chromium；页面内自动演练的 JS 与
-   `scripts/drill.py` 共用同一套 API 与断言逻辑，后者已全量通过，JS 仅做了语法与
-   DOM id 交叉检查。
+5. **前端自动化**：沙箱无 Chromium，改用 jsdom 加载真实页面 + `app.js` 并真实
+   点击按钮（三个自动演练按钮与手动回收按钮链均通过）；未覆盖样式与真实浏览器
+   渲染差异。
 6. **无鉴权/限流**：演练台默认监听 0.0.0.0:8000，仅适合本地/隔离网络演练，
    不要直接暴露到公网。
 7. 资源计数为整数容量模型，未模拟 CPU 拓扑（超线程、cache、NUMA 亲和掩码）、
    大页尺寸（2Mi/1Gi）差异与 VF 驱动/网络策略。
+8. **回收解绑仍是演练台内的可控钩子**：真实环境需要对接设备插件的 unbind 调用和
+   回执（含超时/重试退避），当前由网页按钮模拟成功/失败；重试没有自动退避与次数
+   上限，也没有「Pod 停机」事件源（确认停机是人工动作）。
+9. **状态除内存外无持久化审计**：回收进度、回执链在重置/重启后消失；若要跨重启
+   的审计需引入持久化存储与幂等键落库（当前幂等只靠进程内回执状态）。

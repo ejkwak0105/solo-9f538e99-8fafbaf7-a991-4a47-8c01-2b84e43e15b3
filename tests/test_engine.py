@@ -14,7 +14,11 @@ from app.numa_engine import (
     STATUS_ADMITTED,
     STATUS_FAILED,
     STATUS_RECEIPT_REJECTED,
+    STATUS_RECLAIMED,
+    STATUS_UNBIND_FAILED,
+    STATUS_UNBINDING,
     STATUS_WAITING,
+    RECEIPT_APPROVED,
     RECEIPT_HELD,
     POLICY_AFTER_RECEIPT,
     POLICY_RESERVE_FIRST,
@@ -255,3 +259,168 @@ class EngineDrillTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class ReclaimTests(unittest.TestCase):
+    """压测后停机回收：无 VF 即还、VF 解绑成功/失败/重试、旧回执、重送不让资源改主。"""
+
+    def setUp(self):
+        self.engine = NumaDrillEngine()
+
+    def _admitted_vf(self, cores=2, hugepages=2):
+        o = self.engine.submit_order(cores, hugepages, 1, POLICY_RESERVE_FIRST, hold_receipt=True)
+        self.assertEqual(o["status"], STATUS_WAITING)
+        order, _ = self.engine.resolve_receipt(o["receipt_id"], "release")
+        self.assertEqual(order["status"], STATUS_ADMITTED)
+        return order
+
+    def test_no_vf_stop_releases_cores_and_hugepages_immediately(self):
+        e = self.engine
+        o = e.submit_order(2, 2, 0, POLICY_RESERVE_FIRST, hold_receipt=False)
+        self.assertEqual(o["status"], STATUS_ADMITTED)
+        done = e.confirm_downtime(o["id"])
+        self.assertEqual(done["status"], STATUS_RECLAIMED)
+        self.assertEqual(done["resources"], [])
+        self.assertEqual(done["holds"], {"cores": 0, "hugepages": 0, "vf": 0})
+        self.assertEqual(done["reclaim"]["released"], {"cores": 2, "hugepages": 2, "vf": 0})
+        self.assertIsNotNone(done["reclaim"]["completed_at"])
+        self.assertEqual(free(e, 0), {"cores": 2, "hugepages": 2, "vf": 1})
+        # 已回收的订单不能再确认停机
+        with self.assertRaises(ConflictError):
+            e.confirm_downtime(o["id"])
+
+    def test_vf_unbind_success_releases_after_receipt(self):
+        e = self.engine
+        o = self._admitted_vf()
+        view = e.confirm_downtime(o["id"], reclaim_style="stop_first")
+        self.assertEqual(view["status"], STATUS_UNBINDING)
+        self.assertEqual(view["holds"], {"cores": 0, "hugepages": 0, "vf": 1})
+        self.assertEqual(view["reclaim"]["released"], {"cores": 2, "hugepages": 2, "vf": 0})
+        rid = view["reclaim"]["last_attempt"]["receipt_id"]
+        self.assertEqual(e.receipts[rid]["kind"], "unbind")
+        # 解绑成功前，其他申请照常办结
+        other = e.submit_order(2, 0, 0, POLICY_RESERVE_FIRST, hold_receipt=False)
+        self.assertEqual(other["status"], STATUS_ADMITTED)
+        final, receipt = e.resolve_receipt(rid, "release")
+        self.assertEqual(final["status"], STATUS_RECLAIMED)
+        self.assertEqual(receipt["status"], RECEIPT_APPROVED)
+        self.assertEqual(final["reclaim"]["released"], {"cores": 2, "hugepages": 2, "vf": 1})
+        self.assertEqual(free(e, 0)["vf"], 1)
+        self.assertEqual(final["holds"], {"cores": 0, "hugepages": 0, "vf": 0})
+
+    def test_with_unbind_style_releases_everything_on_success(self):
+        e = self.engine
+        o = self._admitted_vf(cores=1, hugepages=1)
+        view = e.confirm_downtime(o["id"], reclaim_style="with_unbind")
+        self.assertEqual(view["status"], STATUS_UNBINDING)
+        self.assertEqual(view["holds"], {"cores": 1, "hugepages": 1, "vf": 1})
+        self.assertIsNone(view["reclaim"]["cpu_hp_released_at"])
+        rid = view["reclaim"]["last_attempt"]["receipt_id"]
+        final, _ = e.resolve_receipt(rid, "release")
+        self.assertEqual(final["status"], STATUS_RECLAIMED)
+        self.assertEqual(final["reclaim"]["released"], {"cores": 1, "hugepages": 1, "vf": 1})
+        self.assertEqual(free(e, 0), {"cores": 2, "hugepages": 2, "vf": 1})
+
+    def test_vf_unbind_failure_retry_and_stale_receipt(self):
+        e = self.engine
+        o = self._admitted_vf()
+        view = e.confirm_downtime(o["id"])
+        rid1 = view["reclaim"]["last_attempt"]["receipt_id"]
+        failed, _ = e.resolve_receipt(rid1, "reject")
+        self.assertEqual(failed["status"], STATUS_UNBIND_FAILED)
+        self.assertEqual(failed["holds"], {"cores": 0, "hugepages": 0, "vf": 1})
+        self.assertEqual(free(e, 0)["vf"], 0)
+        self.assertIn("可重试", failed["reason"])
+        # 重试 → 新回执、旧回执作废
+        retried = e.retry_unbind(o["id"])
+        rid2 = retried["reclaim"]["last_attempt"]["receipt_id"]
+        self.assertEqual(retried["status"], STATUS_UNBINDING)
+        self.assertNotEqual(rid2, rid1)
+        self.assertEqual(e.receipts[rid1]["status"], "stale")
+        # 旧回执（成功）重送：忽略，不多记归还
+        with self.assertRaises(ConflictError):
+            e.resolve_receipt(rid1, "release")
+        self.assertEqual(e.orders[o["id"]]["reclaim"]["stray_receipts_ignored"], 1)
+        self.assertEqual(free(e, 0)["vf"], 0)
+        self.assertEqual(e._public_order(e.orders[o["id"]])["holds"]["vf"], 1)
+        # 旧回执（失败）重送同样被忽略
+        with self.assertRaises(ConflictError):
+            e.resolve_receipt(rid1, "reject")
+        # 新回执成功 → 回收完成
+        final, _ = e.resolve_receipt(rid2, "release")
+        self.assertEqual(final["status"], STATUS_RECLAIMED)
+        self.assertEqual(free(e, 0)["vf"], 1)
+        self.assertEqual(e.orders[o["id"]]["reclaim"]["released"]["vf"], 1)
+
+    def test_new_order_during_failed_unbind_and_replay_safety(self):
+        e = self.engine
+        e.reset([{"cores": 4, "hugepages": 4, "vf": 1},
+                 {"cores": 2, "hugepages": 0, "vf": 0}])
+        o = self._admitted_vf()
+        view = e.confirm_downtime(o["id"])
+        rid = view["reclaim"]["last_attempt"]["receipt_id"]
+        e.resolve_receipt(rid, "reject")  # 解绑失败，VF 仍归原单
+        # 新申请在等待期间照常办结；VF 被占用时带 VF 申请失败
+        denied = e.submit_order(1, 1, 1, POLICY_RESERVE_FIRST, hold_receipt=True)
+        self.assertEqual(denied["status"], STATUS_FAILED)
+        other = e.submit_order(2, 2, 0, POLICY_RESERVE_FIRST, hold_receipt=False)
+        self.assertEqual(other["status"], STATUS_ADMITTED)
+        # 重试解绑并成功 → VF 回到空闲池，新单可再领
+        e.retry_unbind(o["id"])
+        rid2 = e.orders[o["id"]]["reclaim"]["last_attempt"]["receipt_id"]
+        e.resolve_receipt(rid2, "release")
+        new_vf = e.submit_order(1, 1, 1, POLICY_RESERVE_FIRST, hold_receipt=True)
+        self.assertEqual(new_vf["status"], STATUS_WAITING)
+        new_vf, _ = e.resolve_receipt(new_vf["receipt_id"], "release")
+        self.assertEqual(new_vf["status"], STATUS_ADMITTED)
+        # 旧分配回执重送不能动新单的 VF
+        with self.assertRaises(ConflictError):
+            e.resolve_receipt(o["receipt_id"], "reject")
+        self.assertEqual(e.owners["numa0-vf0"], new_vf["id"])
+        self.assertEqual(e.orders[new_vf["id"]]["resources"][0]["id"], "numa0-vf0")
+        # 原单的旧解绑回执同样不能再改任何资源
+        with self.assertRaises(ConflictError):
+            e.resolve_receipt(rid, "release")
+        self.assertEqual(e.owners["numa0-vf0"], new_vf["id"])
+
+    def test_unbind_receipt_requires_active_order(self):
+        e = self.engine
+        with self.assertRaises(NotFoundError):
+            e.confirm_downtime("NOPE")
+        # 未准入的单不能确认停机
+        w = e.submit_order(2, 2, 1, POLICY_RESERVE_FIRST, hold_receipt=True)
+        with self.assertRaises(ConflictError):
+            e.confirm_downtime(w["id"])
+        # 非法回收方式（扩大库存，避免第一单占满 NUMA0）
+        e.reset([{"cores": 4, "hugepages": 4, "vf": 1},
+                 {"cores": 2, "hugepages": 0, "vf": 0}])
+        o = self._admitted_vf()
+        with self.assertRaises(ValidationError):
+            e.confirm_downtime(o["id"], reclaim_style="whatever")
+
+    def test_concurrent_downtime_no_double_release(self):
+        e = NumaDrillEngine()
+        o = e.submit_order(2, 2, 1, POLICY_RESERVE_FIRST, hold_receipt=True)
+        e.resolve_receipt(o["receipt_id"], "release")
+        results = []
+        lock = threading.Lock()
+
+        def worker(i):
+            try:
+                view = e.confirm_downtime(o["id"], reclaim_style="stop_first")
+                with lock:
+                    results.append(view["status"])
+            except ConflictError:
+                with lock:
+                    results.append("conflict")
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(results.count("unbinding"), 1)
+        self.assertEqual(results.count("conflict"), 19)
+        self.assertEqual(e.orders[o["id"]]["reclaim"]["released"]["cores"], 2)
+        self.assertEqual(e.orders[o["id"]]["reclaim"]["released"]["hugepages"], 2)
+        self.assertEqual(e.orders[o["id"]]["reclaim"]["released"]["vf"], 0)

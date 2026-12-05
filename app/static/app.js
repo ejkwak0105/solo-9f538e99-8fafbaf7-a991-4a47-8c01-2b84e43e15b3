@@ -5,33 +5,51 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
-const TERMINAL = new Set(["admitted", "receipt_rejected", "failed"]);
+const TERMINAL = new Set(["receipt_rejected", "failed", "reclaimed"]);
 
 const STATUS_META = {
   waiting_receipt: ["badge-wait", "等待回执"],
   admitted: ["badge-ok", "已准入"],
   receipt_rejected: ["badge-bad", "回执被拒·已归还"],
   failed: ["badge-bad", "分配失败·已归还"],
+  unbinding: ["badge-wait", "已停机·等待VF解绑"],
+  unbind_failed: ["badge-bad", "解绑失败·VF仍占用"],
+  reclaimed: ["badge-ok", "回收完成"],
 };
 const RECEIPT_META = {
   held: ["badge-receipt-held", "扣住中"],
   approved: ["badge-receipt-ok", "已放行"],
   rejected: ["badge-receipt-bad", "已拒绝"],
+  stale: ["badge-receipt-bad", "已作废"],
+};
+const RECLAIM_STYLE_META = {
+  stop_first: "停机即还核/大页",
+  with_unbind: "解绑成功后一起归还",
 };
 const ACTION_META = {
   claim: ["act-claim", "领取"],
   return: ["act-return", "归还"],
+  return_skip: ["act-return", "跳过归还"],
   confirm: ["act-confirm", "确认"],
   release: ["act-release", "放行回执"],
   reject: ["act-reject", "拒绝回执"],
   receipt_created: ["act-other", "回执生成"],
   receipt_release: ["act-release", "放行"],
   receipt_reject: ["act-reject", "拒绝"],
+  receipt_stale: ["act-reject", "过期回执"],
   submit: ["act-other", "提交"],
   admit: ["act-confirm", "准入"],
   rollback: ["act-return", "回滚"],
   capacity_denied: ["act-reject", "容量拒绝"],
   waiting_receipt: ["act-other", "等待"],
+  downtime_ack: ["act-other", "确认停机"],
+  cpu_hp_release: ["act-return", "归还核/页"],
+  reclaim_wait: ["act-other", "等待解绑"],
+  waiting_unbind: ["act-other", "等待解绑"],
+  vf_release: ["act-return", "归还VF"],
+  unbind_failed: ["act-reject", "解绑失败"],
+  unbind_retry: ["act-other", "重试解绑"],
+  reclaim_done: ["act-confirm", "回收完成"],
   node_reset: ["act-other", "重置节点"],
 };
 
@@ -142,6 +160,59 @@ function renderZones(snapshot) {
 }
 
 /* -------------------------------------------------------------- 渲染：订单 */
+function receiptHtmlFor(receipt) {
+  if (!receipt) return `<span class="muted">无回执</span>`;
+  const [cls, text] = RECEIPT_META[receipt.status] || ["badge-wait", receipt.status_text];
+  return `<div class="receipt-cell">${esc(receipt.id)}<small class="mono"> · ${esc(receipt.kind_text || "回执")}</small></div>
+          <span class="badge ${cls}">${esc(text)}</span>`;
+}
+
+function holdsHtml(order) {
+  const chips = [];
+  const h = order.holds || {};
+  if (h.cores) chips.push(`<span class="hold-chip">核 ×${h.cores}</span>`);
+  if (h.hugepages) chips.push(`<span class="hold-chip">大页 ×${h.hugepages}</span>`);
+  if (h.vf) chips.push(`<span class="hold-chip hold-vf">VF ×${h.vf}</span>`);
+  if (!chips.length) return `<span class="hold-none">无（已全部归还）</span>`;
+  return `<div class="hold-tags">${chips.join("")}</div>`;
+}
+
+function reclaimActionsHtml(order) {
+  const rec = order.reclaim;
+  if (!rec) return "";
+  const styleOptions = Object.entries(RECLAIM_STYLE_META)
+    .map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("");
+  let html = "";
+  if (order.status === "admitted") {
+    html = `
+      <div class="reclaim-box">
+        <div class="reclaim-title">压测结束 · 确认 Pod 已停机后回收</div>
+        <div class="reclaim-controls">
+          <select data-role="reclaim-style" class="select-sm">${styleOptions}</select>
+          <button class="btn btn-sm btn-primary" data-action="downtime" data-oid="${esc(order.id)}">确认停机并回收</button>
+        </div>
+      </div>`;
+  } else if (order.status === "unbinding" || order.status === "unbind_failed") {
+    const att = rec.last_attempt;
+    const cur = att ? `${att.receipt_id}（第 ${att.attempt} 次）` : "—";
+    html = `
+      <div class="reclaim-box">
+        <div class="reclaim-title">回收进度：${esc(RECLAIM_STYLE_META[rec.reclaim_style] || rec.reclaim_style || "")}
+          ｜解绑尝试 ${rec.attempts} 次｜当前回执 ${esc(cur)}</div>
+        ${rec.last_error ? `<div class="reclaim-error">✗ ${esc(rec.last_error)}（VF 仍归本单，可重试）</div>` : ""}
+        <div class="reclaim-controls">
+          ${order.status === "unbind_failed" ? `<button class="btn btn-sm btn-ghost" data-action="unbind-retry" data-oid="${esc(order.id)}">重试解绑</button>` : ""}
+          <button class="btn btn-sm btn-success" data-action="unbind-ok" data-oid="${esc(order.id)}">模拟解绑成功</button>
+          <button class="btn btn-sm btn-danger" data-action="unbind-fail" data-oid="${esc(order.id)}">模拟解绑失败</button>
+        </div>
+      </div>`;
+  } else if (order.status === "reclaimed") {
+    html = `<div class="reclaim-box reclaim-done">✓ 回收完成：核/大页/VF 已全部归还
+      <small>（已归还 核 ${rec.released.cores} / 大页 ${rec.released.hugepages} / VF ${rec.released.vf}）</small></div>`;
+  }
+  return html;
+}
+
 function renderOrders(snapshot) {
   const tbody = $("#orders-tbody");
   $("#orders-count").textContent = `共 ${snapshot.orders.length} 单`;
@@ -153,17 +224,15 @@ function renderOrders(snapshot) {
   tbody.innerHTML = [...snapshot.orders].reverse().map((o) => {
     const [badgeCls, badgeText] = STATUS_META[o.status] || ["badge-wait", o.status];
     const receipt = o.receipt_id ? receiptById.get(o.receipt_id) : null;
-    const receiptHtml = receipt
-      ? `<div class="receipt-cell">${esc(receipt.id)}</div>
-         <span class="badge ${RECEIPT_META[receipt.status]?.[0] || ""}">${esc(RECEIPT_META[receipt.status]?.[1] || receipt.status_text)}</span>`
-      : `<span class="muted">无回执</span>`;
+    const unbindRid = o.reclaim && o.reclaim.last_attempt ? o.reclaim.last_attempt.receipt_id : null;
+    const unbindReceipt = unbindRid ? receiptById.get(unbindRid) : null;
     const resHtml = o.resources.length
       ? `<div class="res-tags">${o.resources.map((r) => `
            <span class="res-tag ${r.phase}" title="${esc(r.id)}（${esc(r.kind_text)}，${r.phase === "allocated" ? "正式分配" : "预留"}）">
              ${esc(shortResId(r.id))}<small>${esc(r.kind_text)}</small>
            </span>`).join("")}</div>`
       : `<span class="muted">无（未领取）</span>`;
-    let actionsHtml = `<span class="muted">终态</span>`;
+    let actionsHtml = `<span class="muted">—</span>`;
     if (o.status === "waiting_receipt" && receipt && receipt.status === "held") {
       actionsHtml = `
         <div class="row-actions">
@@ -178,13 +247,15 @@ function renderOrders(snapshot) {
         <td><strong>${esc(o.id)}</strong><br><span class="muted mono" style="font-family:var(--mono);font-size:11px">${hhmmss(o.created_at)}</span></td>
         <td class="demand-cell">核 ×${o.demand.cores}<br>大页 ×${o.demand.hugepages}<br>${o.demand.vf ? "VF ×1" : "无 VF"}</td>
         <td><span title="${esc(o.policy_text)}">${o.policy === "reserve_first" ? "先预留" : "回执后分配"}</span></td>
-        <td>${receiptHtml}</td>
+        <td>${receiptHtmlFor(receipt)}
+            ${unbindReceipt ? `<div class="unbind-receipt">解绑：${receiptHtmlFor(unbindReceipt)}</div>` : ""}</td>
         <td>
           <span class="badge ${badgeCls}">${esc(badgeText)}</span><br>
           <span class="zone-tag">分配区：${o.zone === null ? "—" : `NUMA${o.zone}`}</span>
         </td>
-        <td>${resHtml}</td>
-        <td><div class="reason">${esc(o.reason || "")}</div>${actionsHtml}</td>
+        <td>${resHtml}
+          <div class="holds-label">仍占用：</div>${holdsHtml(o)}</td>
+        <td><div class="reason">${esc(o.reason || "")}</div>${actionsHtml}${reclaimActionsHtml(o)}</td>
       </tr>`;
   }).join("");
 }
@@ -349,22 +420,52 @@ $("#btn-apply-config").addEventListener("click", async () => {
   }
 });
 
-/* 订单表里的 放行/拒绝 按钮（事件委托，轮询重渲染不丢监听） */
+/* 订单表里的操作按钮（事件委托，轮询重渲染不丢监听） */
 $("#orders-tbody").addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-action]");
   if (!btn || btn.disabled) return;
-  const { rid, action } = btn.dataset;
+  const action = btn.dataset.action;
   btn.disabled = true;
   try {
-    const data = await apiPost(`/api/receipts/${encodeURIComponent(rid)}/${action}`, {});
+    let data;
+    if (action === "release" || action === "reject") {
+      const rid = btn.dataset.rid;
+      data = await apiPost(`/api/receipts/${encodeURIComponent(rid)}/${action}`, {});
+      const label = action === "release" ? "放行" : "拒绝";
+      toast(`回执 ${rid} 已${label} → ${data.order.id}：${data.order.status_text}`,
+        data.order.status === "admitted" ? "ok" : "err");
+    } else if (action === "downtime") {
+      const styleSel = btn.closest(".reclaim-box").querySelector("select[data-role='reclaim-style']");
+      const reclaimStyle = styleSel ? styleSel.value : "stop_first";
+      if (!window.confirm(`确认 ${btn.dataset.oid} 的 Pod 已停机，并按「${RECLAIM_STYLE_META[reclaimStyle]}」回收资源？`)) {
+        btn.disabled = false;
+        return;
+      }
+      data = await apiPost(`/api/orders/${encodeURIComponent(btn.dataset.oid)}/downtime`,
+        { reclaim_style: reclaimStyle });
+      toast(`${data.order.id} 已确认停机：${data.order.status_text}`, "ok");
+    } else if (action === "unbind-retry") {
+      data = await apiPost(`/api/orders/${encodeURIComponent(btn.dataset.oid)}/unbind-retry`, {});
+      toast(`${data.order.id} 已重试解绑，新回执 ${data.order.reclaim.last_attempt.receipt_id}`, "ok");
+    } else if (action === "unbind-ok" || action === "unbind-fail") {
+      const oid = btn.dataset.oid;
+      const current = (state?.orders || []).find((o) => o.id === oid);
+      const rid = current?.reclaim?.last_attempt?.receipt_id;
+      if (!rid) throw new Error("找不到当前解绑回执");
+      const act = action === "unbind-ok" ? "release" : "reject";
+      data = await apiPost(`/api/receipts/${encodeURIComponent(rid)}/${act}`, {});
+      toast(`解绑回执 ${rid} ${action === "unbind-ok" ? "成功" : "失败"} → ${data.order.id}：${data.order.status_text}`,
+        data.order.status === "reclaimed" ? "ok" : "err");
+    } else {
+      btn.disabled = false;
+      return;
+    }
     state = data.state || await apiGet("/api/state");
     renderAll(state);
-    const label = action === "release" ? "放行" : "拒绝";
-    toast(`回执 ${rid} 已${label} → ${data.order.id}：${data.order.status_text}`,
-      data.order.status === "admitted" ? "ok" : "err");
   } catch (err) {
     toast(`操作失败：${err.message}`, "err");
     btn.disabled = false;
+    refresh();
   }
 });
 
@@ -496,6 +597,145 @@ async function runDrill(branch) {
 
 $("#drill-release").addEventListener("click", () => runDrill("release"));
 $("#drill-reject").addEventListener("click", () => runDrill("reject"));
+
+/* ----------------------------------------------------- 停机回收自动自测 */
+async function runReclaimDrill() {
+  if (drillRunning) return;
+  drillRunning = true;
+  const btn = $("#drill-reclaim");
+  btn.disabled = true;
+  const box = $("#drill-log");
+  box.innerHTML = "";
+  let allPass = true;
+  const note = (msg, cls = "info") => drillLog(msg, cls);
+  const orderOf = (snap, id) => snap.orders.find((o) => o.id === id);
+  const hold = (o) => o.holds;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+  const tryPost = async (path, body) => {
+    const resp = await fetch(path, {
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    const data = await resp.json().catch(() => null);
+    return { status: resp.status, data };
+  };
+
+  try {
+    note("===== 停机回收自测开始 =====", "dim");
+
+    /* ---- 场景 1：无 VF 单确认停机即归还核/大页 ---- */
+    note("场景1：无 VF 单（2核+2大页）准入后确认停机");
+    let snap = await apiPost("/api/reset", {}).then((d) => d.state);
+    state = snap; renderConfig(snap); renderAll(snap);
+    const n1 = (await apiPost("/api/orders", PRESETS.o2)).order;
+    allPass &= drillCheck(n1.status === "admitted" && n1.zone === 0, "无 VF 单准入 NUMA0");
+    let data = await apiPost(`/api/orders/${n1.id}/downtime`, { reclaim_style: "stop_first" });
+    let o = data.order;
+    state = data.state; renderAll(state);
+    allPass &= drillCheck(o.status === "reclaimed", "确认停机后无 VF 单直接显示回收完成");
+    allPass &= drillCheck(same(hold(o), { cores: 0, hugepages: 0, vf: 0 }), "该单已不占用任何资源");
+    allPass &= drillCheck(same(o.reclaim.released, { cores: 2, hugepages: 2, vf: 0 }),
+      "归还计数：2 核 / 2 大页 / 0 VF");
+    const z0a = state.zones[0].free;
+    allPass &= drillCheck(same(z0a, { cores: 2, hugepages: 2, vf: 1 }),
+      `NUMA0 余量恢复 {${z0a.cores},${z0a.hugepages},${z0a.vf}}`);
+    const rets = state.ledger.filter((e) => e.order_id === n1.id && e.action === "return");
+    allPass &= drillCheck(rets.length === 4, `归还事件恰好 4 条（核2+页2），实际 ${rets.length}`);
+
+    /* ---- 场景 2：带 VF 单解绑失败、重试、旧回执、新申请 ---- */
+    note("场景2：带 VF 单回收（扩大库存：NUMA0=4核/4页/1VF），解绑失败后重试", "dim");
+    snap = (await apiPost("/api/reset", { zones: [
+      { cores: 4, hugepages: 4, vf: 1 }, { cores: 2, hugepages: 0, vf: 0 },
+    ] })).state;
+    state = snap; renderConfig(snap); renderAll(snap);
+    const a = (await apiPost("/api/orders", PRESETS.o1)).order;   // 2核2页VF 扣回执
+    allPass &= drillCheck(a.status === "waiting_receipt" && a.zone === 0, "带 VF 单等待分配回执");
+    await apiPost(`/api/receipts/${a.receipt_id}/release`, {});
+    snap = await apiGet("/api/state");
+    const aAdm = orderOf(snap, a.id);
+    allPass &= drillCheck(aAdm.status === "admitted", "分配回执放行后准入");
+
+    data = await apiPost(`/api/orders/${a.id}/downtime`, { reclaim_style: "stop_first" });
+    o = data.order; state = data.state; renderAll(state);
+    allPass &= drillCheck(o.status === "unbinding", "确认停机后进入「等待 VF 解绑」而非回收完成");
+    allPass &= drillCheck(same(hold(o), { cores: 0, hugepages: 0, vf: 1 }), "核/大页已归还，VF 仍归原单");
+    const ubRid = o.reclaim.last_attempt.receipt_id;
+    allPass &= drillCheck(ubRid && state.receipts.find((r) => r.id === ubRid)?.kind === "unbind",
+      `生成解绑回执 ${ubRid}`);
+    const z0 = state.zones[0].free;
+    allPass &= drillCheck(same(z0, { cores: 4, hugepages: 4, vf: 0 }),
+      `解绑前核/页已归还：NUMA0 余量 {${z0.cores},${z0.hugepages},${z0.vf}}`);
+
+    // 解绑成功前，其他申请照常办结
+    const n2 = (await apiPost("/api/orders", PRESETS.o2)).order;
+    allPass &= drillCheck(n2.status === "admitted" && n2.zone === 0,
+      "VF 未解绑期间无 VF 新申请照常准入 NUMA0");
+    snap = await apiGet("/api/state");
+    allPass &= drillCheck(same(orderOf(snap, a.id).holds, { cores: 0, hugepages: 0, vf: 1 }),
+      "新申请准入未影响原单仍占用的 VF");
+
+    // 解绑失败
+    data = await apiPost(`/api/receipts/${ubRid}/reject`, {});
+    o = data.order; state = data.state; renderAll(state);
+    allPass &= drillCheck(o.status === "unbind_failed", "模拟解绑失败 → 状态「解绑失败·VF 仍占用」");
+    allPass &= drillCheck(same(hold(o), { cores: 0, hugepages: 0, vf: 1 }), "失败后 VF 仍归原单");
+    const n3 = (await apiPost("/api/orders", { cores: 1, hugepages: 0, vf: true,
+      policy: "reserve_first", hold_receipt: true })).order;
+    allPass &= drillCheck(n3.status === "failed", "VF 被占用期间，新 VF 申请照常办结（失败）");
+
+    // 重试后再送旧回执
+    data = await apiPost(`/api/orders/${a.id}/unbind-retry`, {});
+    o = data.order; state = data.state; renderAll(state);
+    const newRid = o.reclaim.last_attempt.receipt_id;
+    allPass &= drillCheck(o.status === "unbinding" && newRid !== ubRid,
+      `解绑重试生成新回执 ${newRid}，旧回执 ${ubRid} 作废`);
+    let oldReplay = await tryPost(`/api/receipts/${ubRid}/release`, {});
+    allPass &= drillCheck(oldReplay.status === 409, "旧回执（成功）重送被拒（409）");
+    snap = await apiGet("/api/state");
+    allPass &= drillCheck(same(orderOf(snap, a.id).holds, { cores: 0, hugepages: 0, vf: 1 })
+      && state.zones[0].free.vf === 0, "旧回执没有多记归还，VF 仍归原单");
+    const n2holds = orderOf(snap, n2.id).holds;
+    allPass &= drillCheck(same(n2holds, { cores: 2, hugepages: 2, vf: 0 }),
+      "旧回执未动到已分给新单的核/大页");
+
+    // 新回执解绑成功：全部归还后才显示回收完成
+    data = await apiPost(`/api/receipts/${newRid}/release`, {});
+    o = data.order; state = data.state; renderAll(state);
+    allPass &= drillCheck(o.status === "reclaimed", "新回执解绑成功后显示回收完成");
+    allPass &= drillCheck(same(hold(o), { cores: 0, hugepages: 0, vf: 0 }), "该单不再占用任何资源");
+    allPass &= drillCheck(same(o.reclaim.released, { cores: 2, hugepages: 2, vf: 1 }),
+      "归还计数只记一次：核2/页2/VF1");
+    allPass &= drillCheck(state.zones[0].free.vf === 1, "VF 已回到空闲池");
+    const s2 = await tryPost(`/api/receipts/${ubRid}/release`, {});
+    allPass &= drillCheck(s2.status === 409, "回收完成后旧回执重送仍被拒");
+    allPass &= drillCheck(orderOf(await apiGet("/api/state"), n2.id).status === "admitted",
+      "新单资源未被重送回执影响");
+
+    // 回收后 VF 可被新单领取；旧分配回执重送也不能动新单
+    const n4 = (await apiPost("/api/orders", { cores: 1, hugepages: 1, vf: true,
+      policy: "reserve_first", hold_receipt: false })).order;
+    allPass &= drillCheck(n4.status === "admitted" && n4.holds.vf === 1,
+      "回收后新 VF 申请可正常准入并持有 VF");
+    const allocReplay = await tryPost(`/api/receipts/${a.receipt_id}/reject`, {});
+    allPass &= drillCheck(allocReplay.status === 409, "原单分配回执重送被拒（409）");
+    snap = await apiGet("/api/state");
+    allPass &= drillCheck(orderOf(snap, n4.id).status === "admitted"
+      && orderOf(snap, n4.id).holds.vf === 1, "重送回执没有动到新单已领的 VF");
+
+    drillLog(allPass ? "===== 回收自测完成：全部核对项通过 ✅ =====" : "===== 回收自测完成：存在核对不符项，请检查上方 ✗ =====",
+      allPass ? "ok" : "bad");
+  } catch (err) {
+    drillLog(`回收自测异常中断：${err.message}`, "bad");
+    toast(`回收自测失败：${err.message}`, "err");
+  } finally {
+    drillRunning = false;
+    btn.disabled = false;
+    refresh();
+  }
+}
+
+$("#drill-reclaim").addEventListener("click", runReclaimDrill);
 
 /* -------------------------------------------------------------- 启动轮询 */
 renderConfig({ config: [

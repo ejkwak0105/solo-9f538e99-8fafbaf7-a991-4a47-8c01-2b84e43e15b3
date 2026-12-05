@@ -10,6 +10,7 @@
                         → 核对两单终态、各区余量、VF 领还台账；
   补充场景 C：总量够（4 核）但单区不够（每区 2 核）的 3 核申请；
   补充场景 D：after_receipt 策略对照（回执等待期不占核/大页，O2 抢先准入后 O1 放行失败回滚 VF）；
+  补充场景 E：压测后停机回收（无 VF 立即回收；带 VF 解绑失败→重试→旧回执重送→新申请→成功）；
   接口负例：非法参数 400、重复处理回执 409、未知回执 404。
 任何核对项失败则进程退出码为 1。
 """
@@ -305,6 +306,100 @@ def run_api_negatives(cli: Client, report: Report) -> None:
                  f"http={status}")
 
 
+def run_reclaim_flow(cli: Client, report: Report) -> None:
+    """停机回收：无 VF 立即回收；带 VF 解绑失败→重试→旧回执→新申请→成功。"""
+    print("\n========== 补充场景 E：压测后停机回收 ==========")
+    cli.reset()
+    n1 = cli.submit({"cores": 2, "hugepages": 2, "vf": False,
+                     "policy": "reserve_first", "hold_receipt": False})
+    report.check("无 VF 单准入 NUMA0",
+                 n1["status"] == "admitted" and n1["zone"] == 0, n1["status"])
+    status, payload = cli._request(
+        "POST", f"/api/orders/{n1['id']}/downtime", {"reclaim_style": "stop_first"})
+    view = payload.get("order", {})
+    snap = payload.get("state", {})
+    report.check("无 VF 单确认停机后立即回收完成",
+                 status == 200 and view.get("status") == "reclaimed",
+                 f"http={status} status={view.get('status')}")
+    report.check("无 VF 单归还 2 核 / 2 大页，且不再占用资源",
+                 view.get("reclaim", {}).get("released", {}).get("cores") == 2
+                 and view.get("reclaim", {}).get("released", {}).get("vf") == 0
+                 and view.get("holds") == {"cores": 0, "hugepages": 0, "vf": 0},
+                 str(view.get("reclaim", {}).get("released")))
+    report.check("NUMA0 余量恢复样例",
+                 free(snap, 0) == {"cores": 2, "hp": 2, "vf": 1}, str(free(snap, 0)))
+
+    # 扩大库存，便于在 VF 仍被占时验证「其他申请照常办结」
+    snap = cli.reset([{"cores": 4, "hugepages": 4, "vf": 1},
+                      {"cores": 2, "hugepages": 0, "vf": 0}])
+    a = cli.submit(O1)
+    cli.resolve(a["receipt_id"], "release")
+    status, payload = cli._request(
+        "POST", f"/api/orders/{a['id']}/downtime", {"reclaim_style": "stop_first"})
+    view = payload["order"]
+    snap = payload["state"]
+    print(f"   带 VF 单 {a['id']} 停机后 -> {view['status']}，仍占用 {view['holds']}")
+    report.check("带 VF 单停机后为「等待解绑」，核/页已归还、VF 仍归原单",
+                 view["status"] == "unbinding"
+                 and view["holds"] == {"cores": 0, "hugepages": 0, "vf": 1},
+                 f"{view['status']} holds={view['holds']}")
+    ub1 = view["reclaim"]["last_attempt"]["receipt_id"]
+    report.check("生成解绑回执", ub1 and view["reclaim"]["attempts"] == 1, str(ub1))
+
+    o2 = cli.submit({"cores": 2, "hugepages": 2, "vf": False,
+                     "policy": "reserve_first", "hold_receipt": False})
+    report.check("VF 解绑期间无 VF 新申请照常准入（不被阻塞）",
+                 o2["status"] == "admitted", o2["status"])
+
+    status, payload = cli.resolve(ub1, "reject")
+    view = payload["order"]
+    report.check("模拟解绑失败：VF 仍归原单、可重试",
+                 status == 200 and view["status"] == "unbind_failed"
+                 and view["holds"]["vf"] == 1, view["status"])
+    denied = cli.submit({"cores": 1, "hugepages": 0, "vf": True,
+                         "policy": "reserve_first", "hold_receipt": True})
+    report.check("VF 仍被占用时新 VF 申请照常办结（失败）",
+                 denied["status"] == "failed", denied["status"])
+
+    status, payload = cli._request("POST", f"/api/orders/{a['id']}/unbind-retry", {})
+    view = payload["order"]
+    ub2 = view["reclaim"]["last_attempt"]["receipt_id"]
+    report.check("重试生成新解绑回执，旧回执作废",
+                 status == 200 and view["status"] == "unbinding"
+                 and ub2 != ub1 and view["reclaim"]["attempts"] == 2,
+                 f"{ub1}->{ub2}")
+    status, _ = cli.resolve(ub1, "release")
+    snap = cli.state()
+    a_now = next(x for x in snap["orders"] if x["id"] == a["id"])
+    report.check("旧回执（成功）重送被拒 409", status == 409, f"http={status}")
+    report.check("旧回执没有多记归还，VF 仍归原单",
+                 a_now["holds"]["vf"] == 1 and free(snap, 0)["vf"] == 0,
+                 str(a_now["holds"]))
+    o2_now = next(x for x in snap["orders"] if x["id"] == o2["id"])
+    owners = {r["id"]: r["owner"] for z in snap["zones"] for kind in z["resources"]
+              for r in z["resources"][kind]}
+    o2_ids = [r["id"] for r in o2_now["resources"]]
+    report.check("旧回执未动到已分给新单的核/大页",
+                 o2_now["status"] == "admitted" and o2_now["holds"] == {"cores": 2, "hugepages": 2, "vf": 0}
+                 and all(owners.get(rid) == o2_now["id"] for rid in o2_ids),
+                 f"o2 holds={o2_now['holds']} owners={o2_ids}")
+
+    status, payload = cli.resolve(ub2, "release")
+    view = payload["order"]
+    snap = payload["state"]
+    report.check("新回执解绑成功后才显示回收完成",
+                 status == 200 and view["status"] == "reclaimed"
+                 and view["holds"] == {"cores": 0, "hugepages": 0, "vf": 0},
+                 view["status"])
+    report.check("归还计数只记一次：2 核 / 2 大页 / 1 VF",
+                 view["reclaim"]["released"] == {"cores": 2, "hugepages": 2, "vf": 1},
+                 str(view["reclaim"]["released"]))
+    report.check("NUMA0 VF 已回到空闲池",
+                 free(snap, 0)["vf"] == 1, str(free(snap, 0)))
+    status, _ = cli.resolve(ub1, "release")
+    report.check("回收完成后旧回执重送仍被拒 409", status == 409, f"http={status}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="NUMA 准入演练端到端核对")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
@@ -320,6 +415,7 @@ def main() -> int:
         run_script_branch(cli, report, "reject")
         run_zone_shortage(cli, report)
         run_after_receipt_contrast(cli, report)
+        run_reclaim_flow(cli, report)
     except Exception as exc:  # 连接失败等
         print(f"\n[FATAL] 演练脚本无法继续：{type(exc).__name__}: {exc}")
         print("请先启动服务：python3 -m app.server  或  docker compose up --build")
