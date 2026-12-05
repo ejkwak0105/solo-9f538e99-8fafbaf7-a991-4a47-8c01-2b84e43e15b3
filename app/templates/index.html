@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NUMA 同区准入演练台 · Flask 双区节点模拟</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">NUMA</div>
+      <div>
+        <h1>低延迟收包 Pod · 双 NUMA 同区准入演练台</h1>
+        <p>Flask 模拟单节点双 NUMA 区 ｜ 模拟设备插件回执可扣住 / 放行 / 拒绝 ｜ 核·大页·VF 必须同区领齐</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="poll-dot" class="poll-dot" title="每秒轮询状态"></span>
+      <span id="server-time">--:--:--</span>
+      <button id="btn-reset" class="btn btn-ghost" type="button">重置为样例节点</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 左列：提交 / 自动演练 / 配置 / 剧本 -->
+    <section class="col col-left">
+      <div class="card">
+        <h2>① 提交 Pod 准入申请</h2>
+        <form id="order-form" novalidate>
+          <div class="form-row">
+            <label>独占 CPU 核数
+              <input type="number" id="in-cores" min="1" max="64" step="1" value="2" required>
+            </label>
+          </div>
+          <div class="form-row">
+            <label>大页数（HugePages，按页计）
+              <input type="number" id="in-hp" min="0" max="1024" step="1" value="2">
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="check"><input type="checkbox" id="in-vf" checked> 需要 1 个网卡 VF（SR-IOV 虚拟功能）</label>
+          </div>
+          <div class="form-row">
+            <label>核 / 大页分配时机
+              <select id="in-policy">
+                <option value="reserve_first" selected>先预留：提交即占核/大页（题面默认剧本）</option>
+                <option value="after_receipt">回执后分配：回执放行后再分核/大页</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="check"><input type="checkbox" id="in-hold" checked> 扣住模拟设备插件的分配回执（随后手动放行 / 拒绝）</label>
+          </div>
+          <div id="form-error" class="form-error" hidden></div>
+          <button type="submit" class="btn btn-primary btn-block">提交申请</button>
+        </form>
+
+        <div class="presets">
+          <p class="preset-title">一键剧本参数（点击直接提交）：</p>
+          <div class="preset-grid">
+            <button type="button" class="btn btn-preset" data-preset="o1">
+              剧本首单 O1<small>2核 · 2大页 · VF · 扣回执 · 先预留</small>
+            </button>
+            <button type="button" class="btn btn-preset" data-preset="o2">
+              剧本第二单 O2<small>2核 · 2大页 · 无 VF · 先预留</small>
+            </button>
+            <button type="button" class="btn btn-preset" data-preset="zone">
+              总量够单区不够<small>申请 3 核（全节点 4 核 / 每区 2 核）</small>
+            </button>
+            <button type="button" class="btn btn-preset" data-preset="after">
+              策略对照单<small>2核 · 2大页 · VF · 扣回执 · 回执后分配</small>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>② 页面内自动演练（按题面剧本）</h2>
+        <p class="muted">每次运行先重置样例节点，再提交扣住回执的首单与无 VF 第二单，先查第二单是否办结，然后对首单回执分别走「放行」或「拒绝」分支，自动核对两单结果、各区余量与 VF 领还记录。命令行等价脚本：<code>scripts/drill.py</code>。</p>
+        <div class="drill-buttons">
+          <button id="drill-release" class="btn btn-success" type="button">运行：放行分支</button>
+          <button id="drill-reject" class="btn btn-danger" type="button">运行：拒绝分支</button>
+        </div>
+        <div id="drill-log" class="drill-log" aria-live="polite">
+          <div class="log-line log-dim">尚未运行。也可以提交「剧本首单 O1」后，在右侧订单表上手动点「放行回执 / 拒绝回执」。</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>节点库存配置（应用后重置）</h2>
+        <div class="config-grid" id="config-grid"></div>
+        <button id="btn-apply-config" class="btn btn-ghost btn-block" type="button">应用配置并重置</button>
+        <p class="hint">样例默认：NUMA0 = 2 核 / 2 大页 / 1 VF；NUMA1 = 2 核 / 0 大页 / 0 VF。即全节点仅 2 个大页、1 个 VF，且都在同一区（NUMA0）。</p>
+      </div>
+
+      <div class="card">
+        <h2>演练剧本与预期</h2>
+        <ol class="script-steps">
+          <li>重置为样例：两区各 2 核；2 个大页与 1 个 VF 全部在 NUMA0。</li>
+          <li>提交首单 O1：2 核 + 2 大页 + VF，勾选「扣住回执」、策略「先预留」→ O1 进入等待回执，NUMA0 的核/大页/VF 全部被本单预留，余量归零。</li>
+          <li>提交第二单 O2：同样 2 核 + 2 大页但无 VF → 唯一能同区满足的 NUMA0 已被 O1 占满，NUMA1 有核却没有大页 → O2 立即判失败并办结；O1 仍在等回执。</li>
+          <li>放行 O1 回执 → O1 准入：NUMA0 三类资源余量全 0，NUMA1 余 2 核；VF 台账只有领取/确认、无归还。</li>
+          <li>或拒绝 O1 回执 → O1 回滚本单全部预留：两区余量恢复样例；VF 台账出现「领取 + 归还」一对记录。</li>
+          <li>另试 3 核申请：全节点共 4 核但单区最多 2 核 → 总量够、单区不够，直接失败且不动库存。</li>
+          <li>对照「回执后分配」：等待期不占核/大页，O2 可抢先准入 NUMA0；之后放行 O1 会因同区核/页耗尽而失败，VF 自动归还。</li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- 右列：拓扑 / 订单 / 台账 -->
+    <section class="col col-right">
+      <div class="card">
+        <h2>节点拓扑与各区余量 <span class="sub">chip 按 owner 着色，每秒刷新；琥珀=预留，蓝色=正式分配，虚线灰=空闲</span></h2>
+        <div id="zones" class="zones-grid"></div>
+      </div>
+
+      <div class="card">
+        <h2>申请单状态 <span class="sub" id="orders-count"></span></h2>
+        <div class="table-wrap">
+          <table class="orders-table">
+            <thead>
+              <tr>
+                <th>单号</th>
+                <th>需求</th>
+                <th>分配时机</th>
+                <th>设备插件回执</th>
+                <th>状态 / 分配区</th>
+                <th>已领资源</th>
+                <th>原因与操作</th>
+              </tr>
+            </thead>
+            <tbody id="orders-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>VF 领还记录（模拟设备插件台账）</h2>
+        <div class="table-wrap">
+          <table class="ledger-table">
+            <thead>
+              <tr><th>时间</th><th>单号</th><th>VF 资源</th><th>区</th><th>动作</th><th>说明</th></tr>
+            </thead>
+            <tbody id="vf-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <details class="card">
+        <summary>
+          <h2>完整资源事件流（核 / 大页 / VF / 回执 / 订单）</h2>
+        </summary>
+        <div class="table-wrap">
+          <table class="ledger-table">
+            <thead>
+              <tr><th>#</th><th>时间</th><th>单号</th><th>类型</th><th>资源/回执</th><th>区</th><th>动作</th><th>说明</th></tr>
+            </thead>
+            <tbody id="ledger-tbody"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <footer class="footer">
+    演练台仅用于验证 NUMA 同区分配、预留/回滚与设备插件回执协同逻辑；状态为进程内存，重置或重启容器即回到样例。
+    启动：<code>docker compose up --build</code> 后访问 <code>http://localhost:8000</code>；本地直跑：<code>python3 -m app.server</code>。
+  </footer>
+
+  <div id="toast" class="toast" role="status"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
